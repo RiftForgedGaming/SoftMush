@@ -1,0 +1,11 @@
+[package]
+name = "softmush-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PyTorch-style N-D Tensor and full reverse-mode dynamic autograd engine in pure Rust. Zero external dependencies."
+
+[dependencies]
+softmush-softmax = { path = "../softmush-softmax" }

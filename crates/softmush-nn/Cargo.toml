@@ -1,0 +1,12 @@
+[package]
+name = "softmush-nn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PyTorch-style nn.Module layers (Linear, Embedding, norms, Conv1d, SwiGLU, attention, DenseGPT)."
+
+[dependencies]
+softmush-core = { path = "../softmush-core" }
+softmush-softmax = { path = "../softmush-softmax" }

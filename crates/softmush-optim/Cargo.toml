@@ -1,0 +1,11 @@
+[package]
+name = "softmush-optim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PyTorch-style optimizers (SGD, AdamW, Lion, FactoredRMS), LR schedules and gradient clipping."
+
+[dependencies]
+softmush-core = { path = "../softmush-core" }

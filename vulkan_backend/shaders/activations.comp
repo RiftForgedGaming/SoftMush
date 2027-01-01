@@ -1,0 +1,170 @@
+#version 450
+
+/*
+ * SoftMush Vulkan 1.1 Compute Shader: Activations, Binary Ops, OCP FP8 E4M3FN, and Scale
+ *
+ * op_family == 0 (Unary activations):
+ *   kind 0 = ReLU
+ *   kind 1 = GELU (exact tanh approx matching softmush-core:
+ *            0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))))
+ *   kind 2 = SiLU (x * sigmoid(x))
+ *   kind 3 = Sigmoid (numerically stable)
+ *   kind 4 = Tanh
+ *
+ * op_family == 1 (Binary ops):
+ *   kind 0 = Add, kind 1 = Sub, kind 2 = Mul, kind 3 = Div
+ *
+ * op_family == 2 (OCP FP8 E4M3FN quant/dequant):
+ *   Exact IEEE bit-level round-to-nearest-even with +/-448.0 saturation and per-tensor scale.
+ *
+ * op_family == 3 (Scalar scale):
+ *   Out[i] = A[i] * param
+ */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  n;
+    uint  op_family;
+    uint  kind;
+    float param;
+} pc;
+
+float sm_sigmoid(float x) {
+    if (x >= 0.0) {
+        return 1.0 / (1.0 + exp(-x));
+    } else {
+        float ex = exp(x);
+        return ex / (1.0 + ex);
+    }
+}
+
+/* Exact OCP float8_e4m3fn f32 -> u8 with round-to-nearest-even and +/-448 saturation. */
+uint fp8_e4m3fn_from_f32(float val) {
+    uint bits = floatBitsToUint(val);
+    uint sign = (bits >> 24u) & 0x80u;
+    uint abs_bits = bits & 0x7FFFFFFFu;
+
+    /* NaN -> preserve sign in 0x7F / 0xFF */
+    if (abs_bits > 0x7F800000u) {
+        return sign | 0x7Fu;
+    }
+    /* Exact zero -> preserve sign */
+    if (abs_bits == 0u) {
+        return sign;
+    }
+    /* Saturate |val| >= 448.0 (0x43E00000) including +/-inf to +/-448.0 (0x7E / 0xFE) */
+    if (abs_bits >= 0x43E00000u) {
+        return sign | 0x7Eu;
+    }
+
+    uint f32_exp = (abs_bits >> 23u) & 0xFFu;
+
+    if (f32_exp >= 121u) {
+        /* Normal E4M3 range: |val| in [2^-6, 448.0) */
+        uint lsb = (abs_bits >> 20u) & 1u;
+        uint rounded = abs_bits + 0x0007FFFFu + lsb;
+        uint r_exp = ((rounded >> 23u) & 0xFFu) - 120u;
+        uint r_mant = (rounded >> 20u) & 0x07u;
+        return sign | (r_exp << 3u) | r_mant;
+    } else if (f32_exp >= 117u) {
+        /* Subnormal E4M3 range: |val| in [2^-10, 2^-6) */
+        uint sig = (abs_bits & 0x007FFFFFu) | 0x00800000u;
+        uint shift = 141u - f32_exp; /* 21..=24 */
+        uint q = sig >> shift;       /* 0..=7 */
+        uint mask = (1u << shift) - 1u;
+        uint rem = sig & mask;
+        uint half_val = 1u << (shift - 1u);
+        uint round_up = ((rem > half_val) || ((rem == half_val) && ((q & 1u) == 1u))) ? 1u : 0u;
+        return sign | (q + round_up);
+    } else {
+        /* |val| < 2^-10 -> rounds strictly to signed zero */
+        return sign;
+    }
+}
+
+/* Exact OCP float8_e4m3fn u8 -> f32 lossless bit reconstruction. */
+float fp8_e4m3fn_to_f32(uint b) {
+    uint sign = (b & 0x80u) << 24u;
+    uint e = (b >> 3u) & 0x0Fu;
+    uint mant = b & 0x07u;
+
+    uint f32_bits;
+    if (e == 0x0Fu && mant == 0x07u) {
+        f32_bits = sign | 0x7FC00000u;
+    } else if (e == 0u) {
+        if (mant == 0u) {
+            f32_bits = sign;
+        } else {
+            uint m = mant;
+            uint exp_unbiased = 118u; /* 127 - 9 */
+            while ((m & 0x08u) == 0u) {
+                m <<= 1u;
+                exp_unbiased -= 1u;
+            }
+            uint f32_exp = (exp_unbiased + 3u) << 23u;
+            uint f32_mant = (m & 0x07u) << 20u;
+            f32_bits = sign | f32_exp | f32_mant;
+        }
+    } else {
+        uint f32_exp = (e + 120u) << 23u;
+        uint f32_mant = mant << 20u;
+        f32_bits = sign | f32_exp | f32_mant;
+    }
+    return uintBitsToFloat(f32_bits);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n) {
+        return;
+    }
+
+    float x = A[idx];
+    float y = x;
+
+    if (pc.op_family == 0u) {
+        if (pc.kind == 0u) {
+            /* ReLU */
+            y = max(x, 0.0);
+        } else if (pc.kind == 1u) {
+            /* GELU (exact tanh approximation matching softmush-core) */
+            const float SQRT_2_OVER_PI = 0.7978845608;
+            const float COEFF = 0.044715;
+            float u = SQRT_2_OVER_PI * fma(COEFF * x * x, x, x);
+            y = 0.5 * x * (1.0 + tanh(u));
+        } else if (pc.kind == 2u) {
+            /* SiLU */
+            y = x * sm_sigmoid(x);
+        } else if (pc.kind == 3u) {
+            /* Sigmoid */
+            y = sm_sigmoid(x);
+        } else {
+            /* Tanh */
+            y = tanh(x);
+        }
+    } else if (pc.op_family == 1u) {
+        float b = B[idx];
+        if (pc.kind == 0u) {
+            y = x + b;
+        } else if (pc.kind == 1u) {
+            y = x - b;
+        } else if (pc.kind == 2u) {
+            y = x * b;
+        } else {
+            y = x / b;
+        }
+    } else if (pc.op_family == 2u) {
+        float scale = (pc.param > 1e-12) ? pc.param : 1e-12;
+        uint q = fp8_e4m3fn_from_f32(x / scale);
+        y = fp8_e4m3fn_to_f32(q) * scale;
+    } else {
+        y = x * pc.param;
+    }
+
+    Out[idx] = y;
+}

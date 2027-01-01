@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.tmp
+
+# Python caches
+**/__pycache__/
+*.pyc
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+
+# Compiled CUDA artifacts (rebuild locally via cuda_backend/build_cuda.ps1)
+cuda_backend/*.dll
+cuda_backend/*.lib
+cuda_backend/*.exp
+cuda_backend/*.obj
+
+# Compiled Vulkan & WebGPU artifacts (rebuild locally via vulkan_backend/build_vulkan.ps1)
+vulkan_backend/*.dll
+*.lib
+*.exp
+*.obj
+vulkan_backend/shaders/*.spv
+wgpu_backend/target/
+

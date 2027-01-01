@@ -1,0 +1,114 @@
+#version 450
+
+/*
+ * SoftMush Vulkan 1.1 Compute Shader: LayerNorm & RMSNorm
+ *
+ * One workgroup per row (gl_WorkGroupID.x in 0..rows-1).
+ *   mode == 0: LayerNorm over last dim `cols` (optional weight W and bias B)
+ *   mode == 1: RMSNorm over last dim `cols` (optional weight W)
+ */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufW { float W[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufB { float B[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  rows;
+    uint  cols;
+    uint  mode;       /* 0 = LayerNorm, 1 = RMSNorm */
+    uint  has_weight; /* 0 or 1 */
+    uint  has_bias;   /* 0 or 1 (LayerNorm only) */
+    float eps;
+} pc;
+
+shared float s_buf[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.cols;
+    float inv_cols = 1.0 / float(pc.cols);
+
+    if (pc.mode == 0u) {
+        /* LayerNorm: Pass 1 = mean */
+        float local_sum = 0.0;
+        for (uint c = tid; c < pc.cols; c += 256u) {
+            local_sum += X[base + c];
+        }
+        s_buf[tid] = local_sum;
+        barrier();
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_buf[tid] += s_buf[tid + stride];
+            }
+            barrier();
+        }
+        float mean = s_buf[0] * inv_cols;
+        barrier();
+
+        /* LayerNorm: Pass 2 = variance */
+        float local_var = 0.0;
+        for (uint c = tid; c < pc.cols; c += 256u) {
+            float diff = X[base + c] - mean;
+            local_var = fma(diff, diff, local_var);
+        }
+        s_buf[tid] = local_var;
+        barrier();
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_buf[tid] += s_buf[tid + stride];
+            }
+            barrier();
+        }
+        float inv_std = inversesqrt(s_buf[0] * inv_cols + pc.eps);
+        barrier();
+
+        /* LayerNorm: Pass 3 = normalize + optional affine */
+        for (uint c = tid; c < pc.cols; c += 256u) {
+            float y = (X[base + c] - mean) * inv_std;
+            if (pc.has_weight != 0u) {
+                y *= W[c];
+            }
+            if (pc.has_bias != 0u) {
+                y += B[c];
+            }
+            Y[base + c] = y;
+        }
+    } else {
+        /* RMSNorm: Pass 1 = mean square */
+        float local_sq = 0.0;
+        for (uint c = tid; c < pc.cols; c += 256u) {
+            float v = X[base + c];
+            local_sq = fma(v, v, local_sq);
+        }
+        s_buf[tid] = local_sq;
+        barrier();
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_buf[tid] += s_buf[tid + stride];
+            }
+            barrier();
+        }
+        float inv_rms = inversesqrt(s_buf[0] * inv_cols + pc.eps);
+        barrier();
+
+        /* RMSNorm: Pass 2 = normalize + optional weight */
+        for (uint c = tid; c < pc.cols; c += 256u) {
+            float y = X[base + c] * inv_rms;
+            if (pc.has_weight != 0u) {
+                y *= W[c];
+            }
+            Y[base + c] = y;
+        }
+    }
+}

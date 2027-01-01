@@ -1,0 +1,20 @@
+[package]
+name = "softmush-wgpu-backend"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+repository = "https://github.com/RiftForgedGaming/SoftMush"
+authors = ["RiftForged Development Corp"]
+description = "Universal cross-platform WGSL compute shader suite, offline naga 22.1.0 cross-compiler (SPIR-V / Metal MSL / DX12 HLSL / OpenGL GLSL), and portable OpenCL 1.2+ kernel pack for SoftMush."
+
+# Standalone crate; intentionally independent of parent workspace Cargo.toml.
+[workspace]
+
+[features]
+default = []
+runtime = ["dep:wgpu"]
+
+[dependencies]
+naga = { version = "22.1.0", default-features = false, features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
+wgpu = { version = "22.1.0", optional = true }

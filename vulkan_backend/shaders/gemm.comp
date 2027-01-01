@@ -1,0 +1,82 @@
+#version 450
+
+/*
+ * SoftMush Vulkan 1.1 Compute Shader: 16x16 Shared-Memory Tiled SGEMM (Row-Major)
+ *
+ * Computes: C[M, N] = alpha * op(A) * op(B) + beta * C[M, N]
+ *   - trans_a == 0: A is [M, K] row-major; trans_a != 0: A is [K, M] row-major
+ *   - trans_b == 0: B is [K, N] row-major; trans_b != 0: B is [N, K] row-major
+ *   - Supports element offsets (off_a, off_b, off_c) for zero-copy tiled submatrix ops.
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(std430, set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  M;
+    uint  K;
+    uint  N;
+    uint  trans_a;
+    uint  trans_b;
+    uint  off_a;
+    uint  off_b;
+    uint  off_c;
+    float alpha;
+    float beta;
+} pc;
+
+shared float tileA[16][16];
+shared float tileB[16][16];
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x;
+    uint ly  = gl_LocalInvocationID.y;
+    uint col = gl_WorkGroupID.x * 16u + lx;
+    uint row = gl_WorkGroupID.y * 16u + ly;
+
+    float acc = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        /* Load tileA[ly][lx] = op(A)[row, k0 + lx] */
+        uint a_k = k0 + lx;
+        float a_val = 0.0;
+        if (row < pc.M && a_k < pc.K) {
+            uint idx_a = (pc.trans_a == 0u)
+                ? (row * pc.K + a_k)
+                : (a_k * pc.M + row);
+            a_val = A[pc.off_a + idx_a];
+        }
+        tileA[ly][lx] = a_val;
+
+        /* Load tileB[ly][lx] = op(B)[k0 + ly, col] */
+        uint b_k = k0 + ly;
+        float b_val = 0.0;
+        if (b_k < pc.K && col < pc.N) {
+            uint idx_b = (pc.trans_b == 0u)
+                ? (b_k * pc.N + col)
+                : (col * pc.K + b_k);
+            b_val = B[pc.off_b + idx_b];
+        }
+        tileB[ly][lx] = b_val;
+
+        barrier();
+
+        for (uint k = 0u; k < 16u; ++k) {
+            acc = fma(tileA[ly][k], tileB[k][lx], acc);
+        }
+
+        barrier();
+    }
+
+    if (row < pc.M && col < pc.N) {
+        uint idx_c = pc.off_c + row * pc.N + col;
+        if (pc.beta == 0.0) {
+            C[idx_c] = pc.alpha * acc;
+        } else {
+            C[idx_c] = fma(pc.alpha, acc, pc.beta * C[idx_c]);
+        }
+    }
+}

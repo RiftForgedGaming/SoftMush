@@ -1,0 +1,87 @@
+#version 450
+
+/*
+ * SoftMush Vulkan 1.1 Compute Shader: Numerically Stable Row-Wise Softmax & Log-Softmax
+ *
+ * One workgroup per row (gl_WorkGroupID.x in 0..rows-1).
+ *   mode == 0: softmax(x)
+ *   mode == 1: log_softmax(x)
+ */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint mode; /* 0 = softmax, 1 = log_softmax */
+    uint _pad;
+} pc;
+
+shared float s_buf[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.cols;
+
+    /* Pass 1: parallel row max */
+    float local_max = uintBitsToFloat(0xFF800000u); /* -inf */
+    for (uint c = tid; c < pc.cols; c += 256u) {
+        float v = X[base + c];
+        if (v > local_max || isnan(v)) {
+            local_max = v;
+        }
+    }
+    s_buf[tid] = local_max;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float a = s_buf[tid];
+            float b = s_buf[tid + stride];
+            if (b > a || isnan(b)) {
+                s_buf[tid] = b;
+            }
+        }
+        barrier();
+    }
+    float row_max = s_buf[0];
+    barrier();
+
+    /* Pass 2: parallel sum(exp(x - row_max)) */
+    float local_sum = 0.0;
+    for (uint c = tid; c < pc.cols; c += 256u) {
+        local_sum += exp(X[base + c] - row_max);
+    }
+    s_buf[tid] = local_sum;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_buf[tid] += s_buf[tid + stride];
+        }
+        barrier();
+    }
+    float row_sum = s_buf[0];
+    barrier();
+
+    /* Pass 3: write softmax or log_softmax */
+    if (pc.mode == 0u) {
+        float inv_sum = 1.0 / row_sum;
+        for (uint c = tid; c < pc.cols; c += 256u) {
+            Y[base + c] = exp(X[base + c] - row_max) * inv_sum;
+        }
+    } else {
+        float lse = row_max + log(row_sum);
+        for (uint c = tid; c < pc.cols; c += 256u) {
+            Y[base + c] = X[base + c] - lse;
+        }
+    }
+}

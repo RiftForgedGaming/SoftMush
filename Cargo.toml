@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/softmush-softmax",
+    "crates/softmush-core",
+    "crates/softmush-nn",
+    "crates/softmush-optim",
+    "crates/softmush-gpu",
+    "crates/softmush-ffi",
+    "crates/softmush",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+authors = ["RiftForged Development Corp"]
+repository = "https://github.com/RiftForgedGaming/SoftMush"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

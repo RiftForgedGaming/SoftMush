@@ -1,0 +1,15 @@
+[package]
+name = "softmush"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SoftMush: Rust-based PyTorch-style tensor library with full reverse-mode autograd."
+
+[dependencies]
+softmush-softmax = { path = "../softmush-softmax" }
+softmush-core = { path = "../softmush-core" }
+softmush-nn = { path = "../softmush-nn" }
+softmush-optim = { path = "../softmush-optim" }
+softmush-gpu = { path = "../softmush-gpu" }
